@@ -129,8 +129,8 @@ export function logoutUrl(config: ResolvedConfig): string {
   return url.toString();
 }
 
-// How long past its exp a token is still accepted, for a server whose clock
-// is ahead of Authalla's. Synced clocks differ by well under a second, so a
+// How far this server's clock may be ahead of Authalla's before a time in an
+// ID token counts as too long ago. Synced clocks differ by well under a second, so a
 // minute forgives a badly synced one, and is still short next to the 15
 // minutes an ID token lasts by default.
 const CLOCK_TOLERANCE_SECONDS = 60;
@@ -144,6 +144,20 @@ export function expiryProblem(claims: Record<string, unknown>): string | undefin
   if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return "The ID token has no valid expiry time";
   if (Date.now() / 1000 >= claims.exp + CLOCK_TOLERANCE_SECONDS) return "The ID token has expired; check this server's clock";
   return undefined;
+}
+
+// checkSignInAge holds a sign-in to the maxAge it asked for. Authalla has the
+// user sign in again when needed, but max_age travels in the address, where
+// the browser can take it out, so auth_time has to bear it out. It counts
+// from when the sign-in started: a user may spend minutes on Authalla's pages
+// after signing in.
+export function checkSignInAge(claims: Record<string, unknown>, startedAt: number, maxAge: number): void {
+  if (typeof claims.auth_time !== "number" || !Number.isFinite(claims.auth_time)) {
+    throw new OAuthError("invalid_id_token", "The ID token doesn't say when the user signed in", 0);
+  }
+  if (claims.auth_time < startedAt / 1000 - maxAge - CLOCK_TOLERANCE_SECONDS) {
+    throw new OAuthError("sign_in_too_old", "The user signed in longer ago than this sign-in allows", 0);
+  }
 }
 
 // readIdToken checks the ID token's claims and returns them. The signature

@@ -8,6 +8,11 @@
   stays signed in. A stored ID token may still outlive its `exp`.
 - An ID token that also names another app as its audience is refused, and so
   is a refreshed one for a different user.
+- A sign-in with `maxAge` is refused, with the code `sign_in_too_old`, when the
+  ID token's `auth_time` is older than that. Before, only Authalla checked it.
+- When a refresh brings an ID token for another tenant, app or user, the
+  session ends at once and `useAuth().sessionError` says why. Before, the user
+  stayed signed in until a later refresh failed, with no reason given.
 
 ## [0.1.0]
 

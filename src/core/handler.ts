@@ -12,13 +12,21 @@
 import { ERROR_DESCRIPTION_PARAM, ERROR_PARAM, ERROR_PROMPT_PARAM } from "./constants.js";
 import { resolveConfig, type AuthallaOptions, type ResolvedConfig } from "./config.js";
 import { cookieName, jarToHeader, parseCookieHeader, serializeCookie, type CookieJar, type CookieToSet } from "./cookies.js";
-import { authorizationUrl, exchangeCode, OAuthError, type SignInParams } from "./oauth.js";
+import { authorizationUrl, checkSignInAge, exchangeCode, OAuthError, type SignInParams } from "./oauth.js";
 import { requestSession, type RequestCookies } from "./request-session.js";
 import { readSignInParams } from "./sign-in-path.js";
-import { randomString, seal, sha256Base64Url, unseal } from "./seal.js";
+import { decodeJwtPayload, randomString, seal, sha256Base64Url, unseal } from "./seal.js";
 import { cookieOptions, storedFromTokens, writeStoredSession } from "./session.js";
 
-type PendingSignIn = { state: string; verifier: string; nonce: string; returnTo: string; prompt?: SignInParams["prompt"] };
+type PendingSignIn = {
+  state: string;
+  verifier: string;
+  nonce: string;
+  returnTo: string;
+  prompt?: SignInParams["prompt"];
+  /** The maxAge asked for, and when, in milliseconds since the epoch. */
+  age?: { max: number; startedAt: number };
+};
 
 const PENDING_PURPOSE = "pending-sign-in";
 // Long enough to sign up and read an email code; short enough that a
@@ -138,6 +146,7 @@ export function createCore(options: AuthallaOptions = {}) {
       nonce: randomString(),
       returnTo: safeReturnTo(cfg, query.get("returnTo")),
       prompt: params.prompt,
+      age: params.maxAge === undefined ? undefined : { max: params.maxAge, startedAt: Date.now() },
     };
     const sealed = await seal(pending, cfg.secret, PENDING_PURPOSE);
     const cookies = [{ name: pendingCookieName(cfg), value: sealed, options: cookieOptions(cfg, PENDING_MAX_AGE) }];
@@ -176,6 +185,7 @@ export function createCore(options: AuthallaOptions = {}) {
     try {
       const tokens = await exchangeCode(cfg, code, pending.verifier);
       const stored = storedFromTokens(cfg, tokens, pending.nonce);
+      if (pending.age) checkSignInAge(decodeJwtPayload(stored.idToken) ?? {}, pending.age.startedAt, pending.age.max);
       const cookies = await writeStoredSession(cfg, jar, stored);
       return redirect(pending.returnTo, [clearPending, ...cookies]);
     } catch (err) {

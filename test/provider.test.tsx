@@ -51,6 +51,16 @@ describe("AuthallaProvider", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("says why a session ended when the SDK refused its refresh", async () => {
+    const error = { code: "invalid_id_token", description: "The ID token is for another app" };
+    function Reason() {
+      const { sessionEnded, sessionError } = useAuth();
+      return <>{`${sessionEnded}:${sessionError?.code}:${sessionError?.description}`}</>;
+    }
+    await act(async () => root.render(<AuthallaProvider session={{ status: "signed-out", ended: true, error }}><Reason /></AuthallaProvider>));
+    expect(container.textContent).toBe("true:invalid_id_token:The ID token is for another app");
+  });
+
   // With Cache Components a layout that awaits cookies() can't be
   // prerendered, so the layout hands over the promise instead.
   it("takes the session as a promise, loading until it resolves", async () => {

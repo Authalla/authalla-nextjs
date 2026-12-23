@@ -315,7 +315,7 @@ signIn({ prompt: "login", returnTo: "/account/delete" }); // always
 signIn({ maxAge: 300, returnTo: "/account/delete" });     // if they signed in more than 5 minutes ago
 ```
 
-On the server, read when the user signed in from the `auth_time` claim, in seconds since the epoch:
+The SDK refuses a sign-in that comes back older than its `maxAge`. But a user can also open the page without going through that sign-in, so check on the server too. Read when the user signed in from the `auth_time` claim, in seconds since the epoch:
 
 ```ts
 const session = await authalla.requireSession();
@@ -328,6 +328,8 @@ if (Date.now() / 1000 - Number(session.user.claims.auth_time) > 300) {
 
 - If the user cancels sign-in, they come back to `returnTo`, and `useAuth().signInError` is set once, for example to `{ code: "access_denied" }`.
 - If the session ends elsewhere, for example through an admin's **Sign out everywhere**, the user is signed out and `useAuth().sessionEnded` is `true`.
+- If a refresh brings an ID token for another tenant, app, or user, the session ends too, and `useAuth().sessionError` says why, with the code `invalid_id_token`. This usually means that the issuer or client ID in your configuration is wrong. The server logs it as well.
+- If `maxAge` was set and the user's last sign-in turns out to be older, the sign-in is refused and `signInError.code` is `sign_in_too_old`. A session from before stays as it was.
 - If a User API call fails, it throws `UserApiError` with `status`, `code`, and `message`. `status` 401 means that the session is over, 403 means that the token lacks the scope, and 0 means that Authalla didn't answer.
 - If configuration is missing, the first request throws `ConfigError` with the name of the variable to set. `next build` doesn't need the environment.
 
@@ -385,6 +387,7 @@ The redirect URI is `appUrl` plus `basePath` plus `/callback`. Cookies are `Secu
 | `addPasskey({ returnTo?, loginHint?, uiLocales? })` | Sends the signed-in user to Authalla to add a passkey, and then back. |
 | `refresh({ force? })` | Reloads the session. `force` gets new tokens first. |
 | `sessionEnded` | `true` when the session ended without `signOut()`. |
+| `sessionError` | `{ code, description? }` when the session ended because a refresh brought an ID token for another tenant, app, or user. |
 | `signInError` | `{ code, description?, prompt? }`, set once after a sign-in that didn't finish. |
 | `userApi` | The [User API](#user-api), through the route handler. |
 
@@ -455,7 +458,7 @@ type Session = {                   // server only
 
 type ClientSession =               // for the browser, without tokens
   | { status: "signed-in"; user: SessionUser; expiresAt: number; scopes: string[] }
-  | { status: "signed-out"; ended: boolean };
+  | { status: "signed-out"; ended: boolean; error?: { code: string; description?: string } };
 ```
 
 Both `@authalla/nextjs` and `@authalla/nextjs/client` also export `Me`, `UserSession`, `ConnectedApp`, `ConnectedApps`, `Passkey`, and `UserApiError`.

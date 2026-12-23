@@ -7,7 +7,7 @@
 import { createContext, use, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ERROR_DESCRIPTION_PARAM, ERROR_PARAM, ERROR_PROMPT_PARAM } from "../core/constants.js";
 import { signInPath, type SignInOptions } from "../core/sign-in-path.js";
-import type { ClientSession, SessionUser } from "../core/session.js";
+import type { ClientSession, SessionError, SessionUser } from "../core/session.js";
 import { createUserApi, UserApiError, type UserApi } from "../core/user-api.js";
 
 export type { SignInOptions };
@@ -26,6 +26,8 @@ export type AuthState = {
   user: SessionUser | undefined;
   /** Signed out because the session ended elsewhere (revoked, expired), not by signing out here. */
   sessionEnded: boolean;
+  /** Why, when the session ended because a refresh brought tokens the SDK can't trust. */
+  sessionError: SessionError | undefined;
   /** Set once after a sign-in that didn't finish, read from the address. */
   signInError: SignInError | undefined;
   /** Sends the browser to Authalla's sign-in. */
@@ -48,11 +50,12 @@ const AuthContext = createContext<AuthState | undefined>(undefined);
 // The session from the layout while it's on its way, for useAuth({ suspense: true }).
 const PendingContext = createContext<Promise<ClientSession> | undefined>(undefined);
 
-function fromSession(session: ClientSession | undefined): Pick<AuthState, "status" | "user" | "sessionEnded"> {
+function fromSession(session: ClientSession | undefined): Pick<AuthState, "status" | "user" | "sessionEnded" | "sessionError"> {
   return {
     status: session === undefined ? "loading" : session.status,
     user: session?.status === "signed-in" ? session.user : undefined,
     sessionEnded: session?.status === "signed-out" && session.ended,
+    sessionError: session?.status === "signed-out" ? session.error : undefined,
   };
 }
 

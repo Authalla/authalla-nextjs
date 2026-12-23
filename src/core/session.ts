@@ -31,6 +31,13 @@ export type Session = {
   scopes: string[];
 };
 
+/** Why the SDK ended a session: a refresh brought tokens it can't trust. */
+export type SessionError = {
+  /** invalid_id_token: the ID token was from another tenant, or for another app or user. */
+  code: string;
+  description?: string;
+};
+
 /** What the browser may know: the user, never the tokens. */
 export type ClientSession =
   | { status: "signed-in"; user: SessionUser; expiresAt: number; scopes: string[] }
@@ -38,9 +45,11 @@ export type ClientSession =
       status: "signed-out";
       /**
        * True when the session ended without the user signing out here: the
-       * grant was revoked (Sign out everywhere, a suspended user) or expired.
+       * grant was revoked (Sign out everywhere, a suspended user) or expired,
+       * or a refresh was refused, which error then explains.
        */
       ended: boolean;
+      error?: SessionError;
     };
 
 type Stored = {
@@ -54,7 +63,7 @@ type Stored = {
 
 // An ended session stays as a marker until the user signs in or out, so the
 // app can say why they're signed out instead of just showing a sign-in.
-type Ended = { v: 1; ended: true };
+type Ended = { v: 1; ended: true; error?: SessionError };
 
 export type StoredSession = Stored | Ended;
 
@@ -148,7 +157,7 @@ export function toSession(stored: Stored): Session {
 
 export function toClientSession(stored: StoredSession | undefined): ClientSession {
   if (!stored) return { status: "signed-out", ended: false };
-  if (isEnded(stored)) return { status: "signed-out", ended: true };
+  if (isEnded(stored)) return { status: "signed-out", ended: true, error: stored.error };
   const { user, expiresAt, scopes } = toSession(stored);
   return { status: "signed-in", user, expiresAt, scopes };
 }
@@ -175,7 +184,7 @@ function userFromClaims(claims: Record<string, unknown>): SessionUser {
   };
 }
 
-type RefreshOutcome = { kind: "refreshed"; session: Stored } | { kind: "ended" } | { kind: "unavailable" };
+type RefreshOutcome = { kind: "refreshed"; session: Stored } | { kind: "ended"; error?: SessionError } | { kind: "unavailable" };
 
 // Authalla rotates refresh tokens, and treats a rotated one presented again
 // as a stolen token. A page can fire several requests at once, each carrying
@@ -197,6 +206,14 @@ async function refreshOnce(config: ResolvedConfig, stored: Stored): Promise<Refr
     // the session is over. Anything else (Authalla unreachable, a 5xx) may
     // pass, so the user stays signed in with the tokens they have.
     if (err instanceof OAuthError && err.error === "invalid_grant") return { kind: "ended" };
+    // The refresh went through but its ID token isn't for this session, so
+    // none of its tokens are used. The old refresh token is spent, and
+    // presenting it again would end the session as a theft, so it ends here,
+    // with the reason.
+    if (err instanceof OAuthError && err.error === "invalid_id_token") {
+      console.error("authalla: a refresh was refused; ending the session:", err);
+      return { kind: "ended", error: { code: err.error, description: err.description } };
+    }
     console.error("authalla: refreshing the session failed; keeping the current tokens:", err);
     return { kind: "unavailable" };
   }
@@ -231,7 +248,7 @@ export async function freshen(config: ResolvedConfig, jar: CookieJar, { force = 
     case "refreshed":
       return { stored: outcome.session, cookies: await writeStoredSession(config, jar, outcome.session) };
     case "ended": {
-      const ended: Ended = { v: 1, ended: true };
+      const ended: Ended = { v: 1, ended: true, error: outcome.error };
       return { stored: ended, cookies: await writeStoredSession(config, jar, ended) };
     }
     case "unavailable":
