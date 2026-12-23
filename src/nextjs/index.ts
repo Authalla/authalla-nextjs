@@ -22,7 +22,7 @@ import { createUserApi, type UserApi } from "../core/user-api.js";
 export type { AuthallaOptions } from "../core/config.js";
 export type { SignInParams } from "../core/oauth.js";
 export type { SignInOptions } from "../core/sign-in-path.js";
-export type { Session, SessionUser, ClientSession } from "../core/session.js";
+export type { Session, SessionUser, SessionError, ClientSession } from "../core/session.js";
 export { UserApiError, type UserApi, type Me, type UserSession, type ConnectedApp, type ConnectedApps, type Passkey } from "../core/user-api.js";
 export { ConfigError } from "../core/config.js";
 

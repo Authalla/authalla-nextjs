@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCore } from "../src/core/handler.js";
+import { signInPath } from "../src/core/sign-in-path.js";
 import { APP, Browser, CLIENT_ID, FakeAuthalla, ISSUER } from "./fake-authalla.js";
 
 const SECRET = "test-secret-test-secret-test-secret-0123";
@@ -29,6 +30,15 @@ async function signIn(query = "returnTo=/account", approve = (url: string) => au
   expect(start.status).toBe(302);
   const { code, state } = approve(start.headers.get("Location")!);
   return browser.request(`/api/auth/callback?code=${code}&state=${state}`);
+}
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+const errorOf = (response: Response) => new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error");
+
+function later(ms: number) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + ms);
 }
 
 describe("sign-in", () => {
@@ -87,8 +97,103 @@ describe("sign-in", () => {
   it("refuses an ID token carrying another sign-in's nonce", async () => {
     authalla.nonceOverride = "replayed";
     const response = await signIn();
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+    expect(errorOf(response)).toBe("invalid_id_token");
     expect((await browser.session()).status).toBe("signed-out");
+  });
+
+  it.each([
+    ["is missing", () => undefined],
+    ["isn't a number", () => String(nowSeconds() + 900)],
+    ["is null", () => null],
+    ["is in the past", () => nowSeconds() - 3600],
+    ["is past the clock tolerance", () => nowSeconds() - 61],
+  ])("refuses an ID token whose exp %s", async (_, exp) => {
+    authalla.extraClaims = { exp: exp() };
+    const response = await signIn();
+    expect(errorOf(response)).toBe("invalid_id_token");
+    expect((await browser.session()).status).toBe("signed-out");
+  });
+
+  it("accepts an ID token that expired within the clock tolerance", async () => {
+    authalla.extraClaims = { exp: nowSeconds() - 50 };
+    await signIn();
+    expect((await browser.session()).status).toBe("signed-in");
+  });
+
+  it.each([
+    ["another app", ["app_other"]],
+    ["this app and another", [CLIENT_ID, "app_other"]],
+    ["nobody", []],
+  ])("refuses an ID token for %s", async (_, aud) => {
+    authalla.extraClaims = { aud };
+    const response = await signIn();
+    expect(errorOf(response)).toBe("invalid_id_token");
+  });
+
+  it("accepts an audience sent as a list of just this app", async () => {
+    authalla.extraClaims = { aud: [CLIENT_ID] };
+    await signIn();
+    expect((await browser.session()).status).toBe("signed-in");
+  });
+
+  describe("with maxAge", () => {
+    it.each([
+      ["within maxAge", "300", () => nowSeconds() - 200],
+      ["older than maxAge by less than the clock tolerance", "300", () => nowSeconds() - 350],
+      ["just now, with maxAge 0", "0", () => nowSeconds()],
+    ])("accepts a user who signed in %s", async (_, maxAge, authTime) => {
+      authalla.extraClaims = { auth_time: authTime() };
+      expect(errorOf(await signIn(`max_age=${maxAge}`))).toBeNull();
+      expect((await browser.session()).status).toBe("signed-in");
+    });
+
+    it.each([
+      ["longer ago than maxAge", "300", () => nowSeconds() - 3600, "sign_in_too_old"],
+      ["earlier, with maxAge 0", "0", () => nowSeconds() - 3600, "sign_in_too_old"],
+      ["at a time the ID token doesn't say", "300", () => undefined, "invalid_id_token"],
+      ["at a time that isn't a number", "300", () => String(nowSeconds()), "invalid_id_token"],
+    ])("refuses a user who signed in %s", async (_, maxAge, authTime, code) => {
+      authalla.extraClaims = { auth_time: authTime() };
+      expect(errorOf(await signIn(`max_age=${maxAge}`))).toBe(code);
+      expect((await browser.session()).status).toBe("signed-out");
+    });
+
+    it("counts from when the sign-in started, so time spent on Authalla's pages doesn't matter", async () => {
+      authalla.extraClaims = { auth_time: nowSeconds() };
+      const response = await signIn("max_age=0", (url) => {
+        later(10 * 60 * 1000);
+        return authalla.approve(url);
+      });
+      expect(errorOf(response)).toBeNull();
+    });
+
+    it("leaves the session from before as it was when the new sign-in is refused", async () => {
+      await signIn();
+      authalla.extraClaims = { auth_time: nowSeconds() - 3600 };
+      expect(errorOf(await signIn("max_age=300"))).toBe("sign_in_too_old");
+      expect((await browser.session()).status).toBe("signed-in");
+    });
+  });
+
+  it("holds prompt=login to a sign-in made for it, whatever maxAge allows", async () => {
+    authalla.extraClaims = { auth_time: nowSeconds() - 3600 };
+    expect(errorOf(await signIn("prompt=login"))).toBe("sign_in_too_old");
+    expect(errorOf(await signIn("prompt=login&max_age=7200"))).toBe("sign_in_too_old");
+    authalla.extraClaims = { auth_time: nowSeconds() };
+    expect(errorOf(await signIn("prompt=login"))).toBeNull();
+  });
+
+  it.each(["", "-1", "2.5", "1e21", "9".repeat(400), "abc"])("refuses a max_age it can't hold the sign-in to (%s)", async (maxAge) => {
+    const response = await browser.request(`/api/auth/signin?returnTo=/account&max_age=${maxAge}`);
+    const location = new URL(response.headers.get("Location")!, APP);
+    expect(location.origin + location.pathname).toBe(`${APP}/account`);
+    expect(errorOf(response)).toBe("invalid_request");
+  });
+
+  it("doesn't look at auth_time without maxAge", async () => {
+    authalla.extraClaims = { auth_time: nowSeconds() - 30 * 24 * 3600 };
+    await signIn();
+    expect((await browser.session()).status).toBe("signed-in");
   });
 
   it("brings a cancelled sign-in back to the page with Authalla's error", async () => {
@@ -108,7 +213,7 @@ describe("sign-in", () => {
 
   it("says the sign-in expired when the callback arrives without a pending sign-in", async () => {
     const response = await browser.request("/api/auth/callback?code=x&state=y");
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("sign_in_expired");
+    expect(errorOf(response)).toBe("sign_in_expired");
   });
 
   it.each(["//evil.example/x", "https://evil.example/x", "/\\evil.example", "javascript:alert(1)", "/.//evil.example", "/a/..//evil.example", "/%2e//evil.example", "/./\\evil.example"])(
@@ -187,6 +292,66 @@ describe("refresh", () => {
     authalla.expiresIn = 30;
     await signIn();
     authalla.down = true;
+    expect((await browser.session()).status).toBe("signed-in");
+  });
+
+  it("keeps the user signed in after the stored ID token expires", async () => {
+    authalla.expiresIn = 24 * 3600;
+    await signIn();
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { id: "usr_1", name: "Jane Doe" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(0);
+  });
+
+  it("keeps the ID token it has, though expired, when a refresh brings none", async () => {
+    await signIn();
+    authalla.omitIdToken = true;
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { id: "usr_1", name: "Jane Doe" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(1);
+  });
+
+  it.each([
+    ["expired", () => Math.floor(Date.now() / 1000) - 3600],
+    ["without an exp", () => undefined],
+  ])("refuses a refreshed ID token that comes %s, but keeps the rotated refresh token", async (_, exp) => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await signIn();
+    authalla.user.name = "From the refused token";
+    later(2 * 3600 * 1000);
+    authalla.extraClaims = { exp: exp() };
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { name: "Jane Doe" } });
+    expect(error).toHaveBeenCalledOnce();
+    error.mockRestore();
+
+    // Presenting the old refresh token again would end the session.
+    authalla.extraClaims = {};
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { name: "From the refused token" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(2);
+  });
+
+  it.each([
+    ["another issuer", { iss: "https://other.authalla.test" }, `The ID token is from https://other.authalla.test, not ${ISSUER}`],
+    ["another app", { aud: "app_other" }, "The ID token is for another app"],
+    ["another user", { sub: "usr_2" }, "The refreshed ID token is for another user"],
+  ])("ends the session, saying why, when a refresh brings an ID token for %s", async (_, claims, description) => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    authalla.expiresIn = 30;
+    await signIn();
+    authalla.extraClaims = claims;
+    const ended = { status: "signed-out", ended: true, error: { code: "invalid_id_token", description } };
+    // Requests sent at once all hear the same.
+    expect(await Promise.all([browser.session(), browser.session()])).toEqual([ended, ended]);
+    expect(error).toHaveBeenCalledOnce();
+    error.mockRestore();
+    // And it stays ended, without asking Authalla again.
+    expect(await browser.session()).toEqual(ended);
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(1);
+
+    authalla.extraClaims = {};
+    authalla.expiresIn = 3600;
+    await signIn();
     expect((await browser.session()).status).toBe("signed-in");
   });
 
@@ -307,4 +472,14 @@ it("answers 500 without leaking the reason when the app isn't configured", async
   expect(response.status).toBe(500);
   expect(await response.json()).toEqual({ error: "misconfigured", message: "Authalla sign-in isn't configured on this server" });
   expect(error.mock.calls[0][0]).toContain("AUTHALLA_SECRET");
+});
+
+describe("signInPath", () => {
+  it("rounds maxAge down to whole seconds", () => {
+    expect(signInPath("/api/auth", { maxAge: 299.9 })).toBe("/api/auth/signin?max_age=299");
+  });
+
+  it.each([-1, NaN, Infinity, 1e21])("throws on a maxAge that isn't an age (%s)", (maxAge) => {
+    expect(() => signInPath("/api/auth", { maxAge })).toThrow(RangeError);
+  });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@authalla/nextjs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Sign in with Authalla in a Next.js app: server-side sessions, React hooks and the User API.",
   "license": "MIT",
   "repository": {
