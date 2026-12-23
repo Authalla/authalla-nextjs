@@ -5,7 +5,7 @@
 
 import type { ResolvedConfig } from "./config.js";
 import { cookieName, deleteChunked, readChunked, writeChunked, type CookieJar, type CookieOptions, type CookieToSet } from "./cookies.js";
-import { OAuthError, readIdToken, refreshTokens, type TokenResponse } from "./oauth.js";
+import { expiryProblem, OAuthError, readIdToken, refreshTokens, type TokenResponse } from "./oauth.js";
 import { decodeJwtPayload, seal, unseal } from "./seal.js";
 
 export type SessionUser = {
@@ -94,23 +94,42 @@ export function clearStoredSession(config: ResolvedConfig, jar: CookieJar): Cook
   return deleteChunked(jar, sessionCookieName(config), cookieOptions(config, 0));
 }
 
+// checkedIdToken returns the ID token to store: the one just received, once
+// checked, or on a refresh without a usable one, the one from before.
+function checkedIdToken(config: ResolvedConfig, tokens: TokenResponse, nonce: string | undefined, previous?: Stored): string {
+  if (!tokens.id_token) {
+    if (previous) return previous.idToken;
+    throw new OAuthError("invalid_id_token", "Authalla returned no ID token; ask for the openid scope", 0);
+  }
+  const claims = readIdToken(config, tokens.id_token, nonce);
+  // A refresh continues one user's session (OpenID Connect Core 12.2).
+  if (previous && claims.sub !== decodeJwtPayload(previous.idToken)?.sub) {
+    throw new OAuthError("invalid_id_token", "The refreshed ID token is for another user", 0);
+  }
+  const problem = expiryProblem(claims);
+  if (!problem) return tokens.id_token;
+  if (!previous) throw new OAuthError("invalid_id_token", problem, 0);
+  // Only the ID token is refused here. Throwing would also drop the rotated
+  // refresh token that came with it, and presenting the old one again would
+  // look like theft to Authalla and end the session.
+  console.error(`authalla: keeping the previous ID token after a refresh: ${problem}`);
+  return previous.idToken;
+}
+
 export function storedFromTokens(
   config: ResolvedConfig,
   tokens: TokenResponse,
   nonce: string | undefined,
   previous?: Stored,
 ): Stored {
-  // A refresh may come back without an ID token or a new refresh token;
-  // the ones from before still stand.
-  const idToken = tokens.id_token ?? previous?.idToken;
-  if (!idToken) throw new OAuthError("invalid_id_token", "Authalla returned no ID token; ask for the openid scope", 0);
-  // Checked now; read back from the token itself later, so the cookie
-  // doesn't carry the claims twice.
-  if (tokens.id_token) readIdToken(config, tokens.id_token, nonce);
   return {
     v: 1,
-    idToken,
+    // Checked now; read back from the token itself later, so the cookie
+    // doesn't carry the claims twice.
+    idToken: checkedIdToken(config, tokens, nonce, previous),
     accessToken: tokens.access_token,
+    // A refresh may come back without a new refresh token; the one from
+    // before still stands.
     refreshToken: tokens.refresh_token ?? previous?.refreshToken,
     expiresAt: Date.now() + (tokens.expires_in ?? 300) * 1000,
     scope: tokens.scope ?? previous?.scope ?? config.scopes.join(" "),

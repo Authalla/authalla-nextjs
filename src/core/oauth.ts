@@ -129,11 +129,29 @@ export function logoutUrl(config: ResolvedConfig): string {
   return url.toString();
 }
 
+// How long past its exp a token is still accepted, for a server whose clock
+// is ahead of Authalla's. Synced clocks differ by well under a second, so a
+// minute forgives a badly synced one, and is still short next to the 15
+// minutes an ID token lasts by default.
+const CLOCK_TOLERANCE_SECONDS = 60;
+
+// expiryProblem says why a just-received ID token's exp rules it out, or
+// undefined when the token is current. Never for a stored token: that one is
+// kept for the user's claims and outlives its exp, and the refresh token
+// decides when the session is over.
+export function expiryProblem(claims: Record<string, unknown>): string | undefined {
+  // isFinite, because JSON.parse reads 1e999 as Infinity.
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return "The ID token has no valid expiry time";
+  if (Date.now() / 1000 >= claims.exp + CLOCK_TOLERANCE_SECONDS) return "The ID token has expired; check this server's clock";
+  return undefined;
+}
+
 // readIdToken checks the ID token's claims and returns them. The signature
 // is not checked: the token came straight from Authalla's token endpoint
 // over TLS, which OpenID Connect Core 3.1.3.7 accepts in place of it. The
-// claims still have to be for this app, from this tenant, and carry the
-// nonce this sign-in sent.
+// claims still have to be for this app alone, from this tenant, and carry
+// the nonce this sign-in sent. Only for a token just received, and
+// expiryProblem goes with it.
 export function readIdToken(
   config: ResolvedConfig,
   idToken: string,
@@ -145,7 +163,9 @@ export function readIdToken(
     throw new OAuthError("invalid_id_token", `The ID token is from ${String(claims.iss)}, not ${config.issuer}`, 0);
   }
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audience.includes(config.clientId)) throw new OAuthError("invalid_id_token", "The ID token is for another app", 0);
+  // Authalla issues an ID token to one app, so any other audience is one the
+  // app has no reason to trust.
+  if (audience.length === 0 || audience.some((aud) => aud !== config.clientId)) throw new OAuthError("invalid_id_token", "The ID token is for another app", 0);
   if (expectedNonce !== undefined && claims.nonce !== expectedNonce) {
     throw new OAuthError("invalid_id_token", "The ID token's nonce doesn't match this sign-in", 0);
   }

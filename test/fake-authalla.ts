@@ -31,7 +31,10 @@ export class FakeAuthalla {
   nonceOverride: string | undefined;
   /** Make the token endpoint unreachable. */
   down = false;
+  /** Claims added to the ID token; undefined leaves out one it normally has. */
   extraClaims: Record<string, unknown> = {};
+  /** Leave the ID token out of token responses, as a refresh may. */
+  omitIdToken = false;
   private codes = new Map<string, { challenge: string; nonce: string; redirectUri: string }>();
   private grants: Grant[] = [];
 
@@ -71,6 +74,7 @@ export class FakeAuthalla {
     const idClaims: Record<string, unknown> = {
       iss: ISSUER,
       aud: CLIENT_ID,
+      exp: Math.floor(Date.now() / 1000) + 900,
       sub: this.user.sub,
       name: this.user.name,
       email: this.user.email,
@@ -84,7 +88,7 @@ export class FakeAuthalla {
       token_type: "Bearer",
       expires_in: this.expiresIn,
       refresh_token: refreshToken,
-      id_token: jwt(idClaims),
+      id_token: this.omitIdToken ? undefined : jwt(idClaims),
       scope: "openid profile email offline_access",
     });
   }

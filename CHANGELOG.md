@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+- Sign-in refuses an ID token that has expired or has no valid `exp`, with 60
+  seconds of tolerance for clock differences. Before, `exp` wasn't checked. A
+  refresh that brings such a token keeps the previous ID token, so the user
+  stays signed in. A stored ID token may still outlive its `exp`.
+- An ID token that also names another app as its audience is refused, and so
+  is a refreshed one for a different user.
+
 ## [0.1.0]
 
 First release.

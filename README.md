@@ -476,6 +476,7 @@ Any script that runs on your page can steal a token that the browser holds. So t
 
 - The access, refresh, and ID tokens are stored in an encrypted, `httpOnly`, `SameSite=Lax` cookie for up to 30 days. Over `https://`, the cookie is also `Secure`.
 - Sign-in uses PKCE, `state`, and a `nonce`. A separate, short-lived encrypted cookie holds them.
+- Each new ID token must come from your tenant, be for your app, and not have expired, with 60 seconds of tolerance for clock differences. The ID token's `exp` doesn't end the session: `session.idToken` can be past it, so don't pass that token to a service that checks `exp`.
 - `returnTo` accepts only paths on your app, so nobody can use your sign-in links to redirect users to another site.
 - The route handler refuses sign-out, refresh, and User API changes from other origins.
 - When an admin revokes a session at Authalla, the user is signed out the next time the tokens are refreshed. The proxy refreshes them shortly before the access token expires.

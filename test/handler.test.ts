@@ -91,6 +91,43 @@ describe("sign-in", () => {
     expect((await browser.session()).status).toBe("signed-out");
   });
 
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+  it.each([
+    ["is missing", () => undefined],
+    ["isn't a number", () => String(nowSeconds() + 900)],
+    ["is null", () => null],
+    ["is in the past", () => nowSeconds() - 3600],
+    ["is past the clock tolerance", () => nowSeconds() - 61],
+  ])("refuses an ID token whose exp %s", async (_, exp) => {
+    authalla.extraClaims = { exp: exp() };
+    const response = await signIn();
+    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+    expect((await browser.session()).status).toBe("signed-out");
+  });
+
+  it("accepts an ID token that expired within the clock tolerance", async () => {
+    authalla.extraClaims = { exp: nowSeconds() - 50 };
+    await signIn();
+    expect((await browser.session()).status).toBe("signed-in");
+  });
+
+  it.each([
+    ["another app", ["app_other"]],
+    ["this app and another", [CLIENT_ID, "app_other"]],
+    ["nobody", []],
+  ])("refuses an ID token for %s", async (_, aud) => {
+    authalla.extraClaims = { aud };
+    const response = await signIn();
+    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+  });
+
+  it("accepts an audience sent as a list of just this app", async () => {
+    authalla.extraClaims = { aud: [CLIENT_ID] };
+    await signIn();
+    expect((await browser.session()).status).toBe("signed-in");
+  });
+
   it("brings a cancelled sign-in back to the page with Authalla's error", async () => {
     const start = await browser.request("/api/auth/signin?returnTo=/pricing");
     const state = new URL(start.headers.get("Location")!).searchParams.get("state");
@@ -188,6 +225,57 @@ describe("refresh", () => {
     await signIn();
     authalla.down = true;
     expect((await browser.session()).status).toBe("signed-in");
+  });
+
+  function later(ms: number) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + ms);
+  }
+
+  it("keeps the user signed in after the stored ID token expires", async () => {
+    authalla.expiresIn = 24 * 3600;
+    await signIn();
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { id: "usr_1", name: "Jane Doe" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(0);
+  });
+
+  it("keeps the ID token it has, though expired, when a refresh brings none", async () => {
+    await signIn();
+    authalla.omitIdToken = true;
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { id: "usr_1", name: "Jane Doe" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(1);
+  });
+
+  it.each([
+    ["expired", () => Math.floor(Date.now() / 1000) - 3600],
+    ["without an exp", () => undefined],
+  ])("refuses a refreshed ID token that comes %s, but keeps the rotated refresh token", async (_, exp) => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await signIn();
+    authalla.user.name = "From the refused token";
+    later(2 * 3600 * 1000);
+    authalla.extraClaims = { exp: exp() };
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { name: "Jane Doe" } });
+    expect(error).toHaveBeenCalledOnce();
+    error.mockRestore();
+
+    // Presenting the old refresh token again would end the session.
+    authalla.extraClaims = {};
+    later(2 * 3600 * 1000);
+    expect(await browser.session()).toMatchObject({ status: "signed-in", user: { name: "From the refused token" } });
+    expect(authalla.tokenCalls("refresh_token")).toHaveLength(2);
+  });
+
+  it("never takes on another user's tokens from a refresh", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    authalla.expiresIn = 30;
+    await signIn();
+    authalla.extraClaims = { sub: "usr_2" };
+    expect(await browser.session()).toMatchObject({ user: { id: "usr_1" } });
+    expect(error).toHaveBeenCalledOnce();
+    error.mockRestore();
   });
 
   it("a new sign-in clears an ended session", async () => {
