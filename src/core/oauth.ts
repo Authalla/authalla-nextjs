@@ -41,7 +41,7 @@ export type SignInParams = {
    * access_denied.
    */
   prompt?: "create" | "login" | "passkey";
-  /** Seconds since the user last signed in before they must sign in again. */
+  /** Whole seconds since the user last signed in before they must sign in again; a fraction is rounded down. */
   maxAge?: number;
 };
 
@@ -130,32 +130,52 @@ export function logoutUrl(config: ResolvedConfig): string {
 }
 
 // How far this server's clock may be ahead of Authalla's before a time in an
-// ID token counts as too long ago. Synced clocks differ by well under a second, so a
-// minute forgives a badly synced one, and is still short next to the 15
-// minutes an ID token lasts by default.
+// ID token counts as too long ago. Synced clocks differ by well under a
+// second, so a minute forgives a badly synced one, and is still short next
+// to the 15 minutes an ID token lasts by default.
 const CLOCK_TOLERANCE_SECONDS = 60;
+
+// numericDate reads a claim that is a time, in seconds since the epoch.
+// isFinite, because JSON.parse reads 1e999 as Infinity.
+function numericDate(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
 
 // expiryProblem says why a just-received ID token's exp rules it out, or
 // undefined when the token is current. Never for a stored token: that one is
 // kept for the user's claims and outlives its exp, and the refresh token
 // decides when the session is over.
 export function expiryProblem(claims: Record<string, unknown>): string | undefined {
-  // isFinite, because JSON.parse reads 1e999 as Infinity.
-  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return "The ID token has no valid expiry time";
-  if (Date.now() / 1000 >= claims.exp + CLOCK_TOLERANCE_SECONDS) return "The ID token has expired; check this server's clock";
+  const exp = numericDate(claims.exp);
+  if (exp === undefined) return "The ID token has no valid expiry time";
+  if (Date.now() / 1000 >= exp + CLOCK_TOLERANCE_SECONDS) return "The ID token has expired; check this server's clock";
   return undefined;
 }
 
-// checkSignInAge holds a sign-in to the maxAge it asked for. Authalla has the
-// user sign in again when needed, but max_age travels in the address, where
-// the browser can take it out, so auth_time has to bear it out. It counts
-// from when the sign-in started: a user may spend minutes on Authalla's pages
-// after signing in.
-export function checkSignInAge(claims: Record<string, unknown>, startedAt: number, maxAge: number): void {
-  if (typeof claims.auth_time !== "number" || !Number.isFinite(claims.auth_time)) {
-    throw new OAuthError("invalid_id_token", "The ID token doesn't say when the user signed in", 0);
-  }
-  if (claims.auth_time < startedAt / 1000 - maxAge - CLOCK_TOLERANCE_SECONDS) {
+/** How recent a sign-in has to be. */
+export type SignInAge = {
+  /** Seconds between the user signing in and startedAt, at most. */
+  max: number;
+  /** When the app started the sign-in, in milliseconds since the epoch. */
+  startedAt: number;
+};
+
+// signInAge is the age the parameters ask for, if any. prompt=login wants a
+// sign-in made for this request, which is an age of 0.
+export function signInAge(params: SignInParams): SignInAge | undefined {
+  const max = params.prompt === "login" ? 0 : params.maxAge;
+  return max === undefined ? undefined : { max, startedAt: Date.now() };
+}
+
+// checkSignInAge holds a sign-in to the age it asked for. Authalla has the
+// user sign in again when needed, but prompt and max_age travel in the
+// address, where the browser can take them out, so auth_time has to bear it
+// out. It counts from when the sign-in started: a user may spend minutes on
+// Authalla's pages after signing in.
+export function checkSignInAge(claims: Record<string, unknown>, age: SignInAge): void {
+  const authTime = numericDate(claims.auth_time);
+  if (authTime === undefined) throw new OAuthError("invalid_id_token", "The ID token doesn't say when the user signed in", 0);
+  if (authTime < age.startedAt / 1000 - age.max - CLOCK_TOLERANCE_SECONDS) {
     throw new OAuthError("sign_in_too_old", "The user signed in longer ago than this sign-in allows", 0);
   }
 }
@@ -179,7 +199,9 @@ export function readIdToken(
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   // Authalla issues an ID token to one app, so any other audience is one the
   // app has no reason to trust.
-  if (audience.length === 0 || audience.some((aud) => aud !== config.clientId)) throw new OAuthError("invalid_id_token", "The ID token is for another app", 0);
+  if (audience.length === 0 || audience.some((aud) => aud !== config.clientId)) {
+    throw new OAuthError("invalid_id_token", "The ID token is for another app", 0);
+  }
   if (expectedNonce !== undefined && claims.nonce !== expectedNonce) {
     throw new OAuthError("invalid_id_token", "The ID token's nonce doesn't match this sign-in", 0);
   }

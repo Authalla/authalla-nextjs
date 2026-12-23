@@ -33,7 +33,7 @@ export type Session = {
 
 /** Why the SDK ended a session: a refresh brought tokens it can't trust. */
 export type SessionError = {
-  /** invalid_id_token: the ID token was from another tenant, or for another app or user. */
+  /** invalid_id_token: the ID token was from another tenant, for another app or user, or couldn't be read. */
   code: string;
   description?: string;
 };

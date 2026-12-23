@@ -24,7 +24,7 @@ export type SignInError = {
 export type AuthState = {
   status: "loading" | "signed-in" | "signed-out";
   user: SessionUser | undefined;
-  /** Signed out because the session ended elsewhere (revoked, expired), not by signing out here. */
+  /** Signed out because the session ended (revoked, expired, or a refresh was refused), not by signing out here. */
   sessionEnded: boolean;
   /** Why, when the session ended because a refresh brought tokens the SDK can't trust. */
   sessionError: SessionError | undefined;

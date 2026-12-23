@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCore } from "../src/core/handler.js";
+import { signInPath } from "../src/core/sign-in-path.js";
 import { APP, Browser, CLIENT_ID, FakeAuthalla, ISSUER } from "./fake-authalla.js";
 
 const SECRET = "test-secret-test-secret-test-secret-0123";
@@ -29,6 +30,15 @@ async function signIn(query = "returnTo=/account", approve = (url: string) => au
   expect(start.status).toBe(302);
   const { code, state } = approve(start.headers.get("Location")!);
   return browser.request(`/api/auth/callback?code=${code}&state=${state}`);
+}
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+const errorOf = (response: Response) => new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error");
+
+function later(ms: number) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + ms);
 }
 
 describe("sign-in", () => {
@@ -87,11 +97,9 @@ describe("sign-in", () => {
   it("refuses an ID token carrying another sign-in's nonce", async () => {
     authalla.nonceOverride = "replayed";
     const response = await signIn();
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+    expect(errorOf(response)).toBe("invalid_id_token");
     expect((await browser.session()).status).toBe("signed-out");
   });
-
-  const nowSeconds = () => Math.floor(Date.now() / 1000);
 
   it.each([
     ["is missing", () => undefined],
@@ -102,7 +110,7 @@ describe("sign-in", () => {
   ])("refuses an ID token whose exp %s", async (_, exp) => {
     authalla.extraClaims = { exp: exp() };
     const response = await signIn();
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+    expect(errorOf(response)).toBe("invalid_id_token");
     expect((await browser.session()).status).toBe("signed-out");
   });
 
@@ -119,7 +127,7 @@ describe("sign-in", () => {
   ])("refuses an ID token for %s", async (_, aud) => {
     authalla.extraClaims = { aud };
     const response = await signIn();
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("invalid_id_token");
+    expect(errorOf(response)).toBe("invalid_id_token");
   });
 
   it("accepts an audience sent as a list of just this app", async () => {
@@ -129,8 +137,6 @@ describe("sign-in", () => {
   });
 
   describe("with maxAge", () => {
-    const errorOf = (response: Response) => new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error");
-
     it.each([
       ["within maxAge", "300", () => nowSeconds() - 200],
       ["older than maxAge by less than the clock tolerance", "300", () => nowSeconds() - 350],
@@ -155,8 +161,7 @@ describe("sign-in", () => {
     it("counts from when the sign-in started, so time spent on Authalla's pages doesn't matter", async () => {
       authalla.extraClaims = { auth_time: nowSeconds() };
       const response = await signIn("max_age=0", (url) => {
-        vi.useFakeTimers({ toFake: ["Date"] });
-        vi.setSystemTime(Date.now() + 10 * 60 * 1000);
+        later(10 * 60 * 1000);
         return authalla.approve(url);
       });
       expect(errorOf(response)).toBeNull();
@@ -168,6 +173,21 @@ describe("sign-in", () => {
       expect(errorOf(await signIn("max_age=300"))).toBe("sign_in_too_old");
       expect((await browser.session()).status).toBe("signed-in");
     });
+  });
+
+  it("holds prompt=login to a sign-in made for it, whatever maxAge allows", async () => {
+    authalla.extraClaims = { auth_time: nowSeconds() - 3600 };
+    expect(errorOf(await signIn("prompt=login"))).toBe("sign_in_too_old");
+    expect(errorOf(await signIn("prompt=login&max_age=7200"))).toBe("sign_in_too_old");
+    authalla.extraClaims = { auth_time: nowSeconds() };
+    expect(errorOf(await signIn("prompt=login"))).toBeNull();
+  });
+
+  it.each(["", "-1", "2.5", "1e21", "9".repeat(400), "abc"])("refuses a max_age it can't hold the sign-in to (%s)", async (maxAge) => {
+    const response = await browser.request(`/api/auth/signin?returnTo=/account&max_age=${maxAge}`);
+    const location = new URL(response.headers.get("Location")!, APP);
+    expect(location.origin + location.pathname).toBe(`${APP}/account`);
+    expect(errorOf(response)).toBe("invalid_request");
   });
 
   it("doesn't look at auth_time without maxAge", async () => {
@@ -193,7 +213,7 @@ describe("sign-in", () => {
 
   it("says the sign-in expired when the callback arrives without a pending sign-in", async () => {
     const response = await browser.request("/api/auth/callback?code=x&state=y");
-    expect(new URL(response.headers.get("Location")!, APP).searchParams.get("authalla_error")).toBe("sign_in_expired");
+    expect(errorOf(response)).toBe("sign_in_expired");
   });
 
   it.each(["//evil.example/x", "https://evil.example/x", "/\\evil.example", "javascript:alert(1)", "/.//evil.example", "/a/..//evil.example", "/%2e//evil.example", "/./\\evil.example"])(
@@ -275,11 +295,6 @@ describe("refresh", () => {
     expect((await browser.session()).status).toBe("signed-in");
   });
 
-  function later(ms: number) {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.now() + ms);
-  }
-
   it("keeps the user signed in after the stored ID token expires", async () => {
     authalla.expiresIn = 24 * 3600;
     await signIn();
@@ -326,7 +341,8 @@ describe("refresh", () => {
     await signIn();
     authalla.extraClaims = claims;
     const ended = { status: "signed-out", ended: true, error: { code: "invalid_id_token", description } };
-    expect(await browser.session()).toEqual(ended);
+    // Requests sent at once all hear the same.
+    expect(await Promise.all([browser.session(), browser.session()])).toEqual([ended, ended]);
     expect(error).toHaveBeenCalledOnce();
     error.mockRestore();
     // And it stays ended, without asking Authalla again.
@@ -456,4 +472,14 @@ it("answers 500 without leaking the reason when the app isn't configured", async
   expect(response.status).toBe(500);
   expect(await response.json()).toEqual({ error: "misconfigured", message: "Authalla sign-in isn't configured on this server" });
   expect(error.mock.calls[0][0]).toContain("AUTHALLA_SECRET");
+});
+
+describe("signInPath", () => {
+  it("rounds maxAge down to whole seconds", () => {
+    expect(signInPath("/api/auth", { maxAge: 299.9 })).toBe("/api/auth/signin?max_age=299");
+  });
+
+  it.each([-1, NaN, Infinity, 1e21])("throws on a maxAge that isn't an age (%s)", (maxAge) => {
+    expect(() => signInPath("/api/auth", { maxAge })).toThrow(RangeError);
+  });
 });

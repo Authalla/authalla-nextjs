@@ -315,21 +315,31 @@ signIn({ prompt: "login", returnTo: "/account/delete" }); // always
 signIn({ maxAge: 300, returnTo: "/account/delete" });     // if they signed in more than 5 minutes ago
 ```
 
-The SDK refuses a sign-in that comes back older than its `maxAge`. But a user can also open the page without going through that sign-in, so check on the server too. Read when the user signed in from the `auth_time` claim, in seconds since the epoch:
+The SDK refuses a sign-in that comes back older than you asked for. The age counts from when the sign-in started, so the time a user spends on the Authalla pages doesn't matter, and there are 60 seconds of tolerance for clock differences.
 
-```ts
-const session = await authalla.requireSession();
-if (Date.now() / 1000 - Number(session.user.claims.auth_time) > 300) {
-  redirect(authalla.signInUrl({ maxAge: 300, returnTo: "/account/delete" }));
+A user can also open the page without going through that sign-in, so check on the server too. Read when the user signed in from the `auth_time` claim, in seconds since the epoch:
+
+```tsx
+export default async function DeleteAccount({ searchParams }: { searchParams: Promise<{ authalla_error?: string }> }) {
+  const session = await authalla.requireSession();
+  const recent = Date.now() / 1000 - Number(session.user.claims.auth_time) <= 300;
+  if (!recent) {
+    // The sign-in was refused or cancelled: say so, or the page would redirect forever.
+    if ((await searchParams).authalla_error) return <p>Sign in again to delete your account.</p>;
+    redirect(authalla.signInUrl({ maxAge: 300, returnTo: "/account/delete" }));
+  }
+  return <DeleteAccountForm />;
 }
 ```
+
+Make the same `auth_time` check in the Server Action that deletes the account.
 
 ### Handle errors
 
 - If the user cancels sign-in, they come back to `returnTo`, and `useAuth().signInError` is set once, for example to `{ code: "access_denied" }`.
 - If the session ends elsewhere, for example through an admin's **Sign out everywhere**, the user is signed out and `useAuth().sessionEnded` is `true`.
-- If a refresh brings an ID token for another tenant, app, or user, the session ends too, and `useAuth().sessionError` says why, with the code `invalid_id_token`. This usually means that the issuer or client ID in your configuration is wrong. The server logs it as well.
-- If `maxAge` was set and the user's last sign-in turns out to be older, the sign-in is refused and `signInError.code` is `sign_in_too_old`. A session from before stays as it was.
+- If a refresh brings an ID token that is for another tenant, app, or user, or that can't be read, the session ends too, and `useAuth().sessionError` says why, with the code `invalid_id_token`. Check whether the issuer or client ID in your configuration changed since the user signed in. The server logs the error as well.
+- If a sign-in with `maxAge` or `prompt: "login"` comes back with an older sign-in than it asked for, it's refused and `signInError.code` is `sign_in_too_old`. A session from before stays as it was.
 - If a User API call fails, it throws `UserApiError` with `status`, `code`, and `message`. `status` 401 means that the session is over, 403 means that the token lacks the scope, and 0 means that Authalla didn't answer.
 - If configuration is missing, the first request throws `ConfigError` with the name of the variable to set. `next build` doesn't need the environment.
 
@@ -387,7 +397,7 @@ The redirect URI is `appUrl` plus `basePath` plus `/callback`. Cookies are `Secu
 | `addPasskey({ returnTo?, loginHint?, uiLocales? })` | Sends the signed-in user to Authalla to add a passkey, and then back. |
 | `refresh({ force? })` | Reloads the session. `force` gets new tokens first. |
 | `sessionEnded` | `true` when the session ended without `signOut()`. |
-| `sessionError` | `{ code, description? }` when the session ended because a refresh brought an ID token for another tenant, app, or user. |
+| `sessionError` | A [`SessionError`](#types) when the session ended because a refresh brought an ID token that the SDK refused. |
 | `signInError` | `{ code, description?, prompt? }`, set once after a sign-in that didn't finish. |
 | `userApi` | The [User API](#user-api), through the route handler. |
 
@@ -401,7 +411,7 @@ With `suspense: true`, `useAuth()` suspends until the session is known instead o
 | --- | --- |
 | `returnTo` | The path to come back to. A value that isn't a path on your app becomes `/`. |
 | `prompt` | `"create"` opens sign-up. `"login"` makes a signed-in user sign in again. `"passkey"` adds a passkey, which `addPasskey()` does for you. |
-| `maxAge` | The user signs in again if their last sign-in was more than this many seconds ago. |
+| `maxAge` | The user signs in again if their last sign-in was more than this many seconds ago. A fraction is rounded down. A negative number throws `RangeError`. |
 | `loginHint` | The email to fill in. |
 | `uiLocales` | The sign-in page's language, for example `"fi"` or `"sv en"`. |
 
@@ -458,7 +468,9 @@ type Session = {                   // server only
 
 type ClientSession =               // for the browser, without tokens
   | { status: "signed-in"; user: SessionUser; expiresAt: number; scopes: string[] }
-  | { status: "signed-out"; ended: boolean; error?: { code: string; description?: string } };
+  | { status: "signed-out"; ended: boolean; error?: SessionError };
+
+type SessionError = { code: string; description?: string }; // why a refresh was refused
 ```
 
 Both `@authalla/nextjs` and `@authalla/nextjs/client` also export `Me`, `UserSession`, `ConnectedApp`, `ConnectedApps`, `Passkey`, and `UserApiError`.
@@ -479,7 +491,7 @@ Any script that runs on your page can steal a token that the browser holds. So t
 
 - The access, refresh, and ID tokens are stored in an encrypted, `httpOnly`, `SameSite=Lax` cookie for up to 30 days. Over `https://`, the cookie is also `Secure`.
 - Sign-in uses PKCE, `state`, and a `nonce`. A separate, short-lived encrypted cookie holds them.
-- Each new ID token must come from your tenant, be for your app, and not have expired, with 60 seconds of tolerance for clock differences. The ID token's `exp` doesn't end the session: `session.idToken` can be past it, so don't pass that token to a service that checks `exp`.
+- Each new ID token must come from your tenant, be for your app alone, and not have expired, with 60 seconds of tolerance for clock differences. After a refresh, it must also be for the same user. The ID token's `exp` doesn't end the session: `session.idToken` can be past it, so don't pass that token to a service that checks `exp`.
 - `returnTo` accepts only paths on your app, so nobody can use your sign-in links to redirect users to another site.
 - The route handler refuses sign-out, refresh, and User API changes from other origins.
 - When an admin revokes a session at Authalla, the user is signed out the next time the tokens are refreshed. The proxy refreshes them shortly before the access token expires.
